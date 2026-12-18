@@ -9,6 +9,68 @@ class SJa extends S {
   SJa([String locale = 'ja']) : super(locale);
 
   @override
+  String get subtitleZipEncodingTitle => 'ZIP ファイル名の文字コード';
+
+  @override
+  String get subtitleZipEncodingDescription =>
+      '文字コードが指定されていないファイル名があります。圧縮時に使用した文字コードを選択してください。Unicode と明示されているファイル名には影響しません。';
+
+  @override
+  String get subtitleZipEncodingUtf8 => 'UTF-8（未指定）';
+
+  @override
+  String get subtitleZipEncodingCp437 => '標準 ZIP（CP437）';
+
+  @override
+  String get subtitleZipEncodingGbk => '従来の簡体字中国語（GBK）';
+
+  @override
+  String subtitleImportProgress(int count) {
+    return '字幕ファイルを $count 件インポート済み…';
+  }
+
+  @override
+  String subtitleImportComplete(int count) {
+    return '字幕ファイルを $count 件インポートしました。';
+  }
+
+  @override
+  String subtitleImportPartial(int imported, int failed) {
+    return '成功: $imported 件、失敗: $failed 件。元のファイルは保持されています。詳細はアプリのログをご確認ください。';
+  }
+
+  @override
+  String get subtitleImportNoFiles => '対応する字幕ファイルが見つかりませんでした。';
+
+  @override
+  String get subtitleImportFailed =>
+      'インポートを完了できませんでした。元のファイルと既存の字幕は保持されています。アプリのログを確認してから再試行してください。';
+
+  @override
+  String get subtitleImportChooseExternal =>
+      '字幕ライブラリの外にあり、ライブラリ自体を含まないフォルダーを選択してください。';
+
+  @override
+  String get subtitleLibraryPathConflict =>
+      '一部の字幕パスを正規化できませんでした。ファイルは保持されています。アプリのログを確認し、名前の競合を解消してから再読み込みしてください。';
+
+  @override
+  String get downloadFolderUnavailable =>
+      'ダウンロード先を利用できません。ストレージを再接続するか、フォルダへのアクセス権を復元してから再試行してください。';
+
+  @override
+  String get downloadFolderOverlap => '現在のダウンロード先と親子関係にない別のフォルダを選んでください。';
+
+  @override
+  String get subtitleLibraryStorageUnavailable =>
+      '字幕ライブラリの操作を完了できませんでした。既存のファイルは保持されています。空き容量、アクセス権限、アプリのログを確認してから再試行してください。';
+
+  @override
+  String subtitleLibraryRelocated(int files, int errors) {
+    return '字幕ライブラリをコピーし、検証しました。元のライブラリは復元用に保持されています。移動したダウンロードファイル: $files 件、エラー: $errors 件。その他のファイルは元の場所に保持されています。';
+  }
+
+  @override
   String get appTitle => 'KikoFlu';
 
   @override
@@ -714,6 +776,9 @@ class SJa extends S {
   String get repeatOne => '1曲リピート';
 
   @override
+  String get repeatShuffle => 'リストシャッフル';
+
+  @override
   String get repeatAll => '全曲リピート';
 
   @override
@@ -868,6 +933,13 @@ class SJa extends S {
 
   @override
   String get translationTargetLanguage => 'ターゲット言語';
+
+  @override
+  String get autoTranslateLyrics => '再生時に字幕を自動翻訳';
+
+  @override
+  String get autoTranslateLyricsDesc =>
+      '曲の読み込み時に選択した翻訳サービスに字幕を送信します。料金が発生する場合があります。';
 
   @override
   String get autoSaveTranslatedLyrics => '翻訳した歌詞を自動保存';

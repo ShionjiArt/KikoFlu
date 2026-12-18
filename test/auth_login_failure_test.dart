@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -25,8 +26,17 @@ final Object _skipOutsideTempDirs = Platform.isLinux || Platform.isWindows
 
 /// Accepts credentials only on server A; every other server rejects them.
 class _FakeApiService extends KikoeruApiService {
-  final List<String> loginHosts = [];
-  final List<String> registerHosts = [];
+  _FakeApiService([_FakeApiService? parent])
+    : loginHosts = parent?.loginHosts ?? [],
+      registerHosts = parent?.registerHosts ?? [],
+      pending = parent?.pending;
+
+  @override
+  KikoeruApiService forAuthentication(String? cookie) => _FakeApiService(this);
+
+  Completer<Map<String, dynamic>>? pending;
+  final List<String> loginHosts;
+  final List<String> registerHosts;
   int userInfoCalls = 0;
 
   @override
@@ -36,6 +46,7 @@ class _FakeApiService extends KikoeruApiService {
     String host,
   ) async {
     loginHosts.add(host);
+    if (username == "slow") return pending!.future;
     if (host != _hostA) {
       throw KikoeruApiException('Login failed', 'HTTP 401');
     }
@@ -230,6 +241,11 @@ void main() {
       final (container, notifier) = await startWithoutSession(api);
 
       expect(await notifier.login('alice', 'pw', _hostA, 'a-cookie'), isTrue);
+      final profile = StorageService.getMap('current_user')!;
+      expect(profile['name'], 'alice');
+      expect(profile.keys, isNot(contains('password')));
+      expect(profile.keys, isNot(contains('serverCookie')));
+      expect(profile.keys, isNot(contains('token')));
       expect(api.currentHost, _hostA);
       expect(api.currentToken, _tokenA);
       expect(StorageService.getString('server_cookie'), 'a-cookie');
@@ -259,6 +275,7 @@ void main() {
       expect(success, isFalse);
       expect(StorageService.getString('server_cookie'), isNull);
       expect(StorageService.getString('auth_token'), isNull);
+      expect(api.currentHost, isNull);
 
       final state = container.read(authProvider);
       expect(state.isLoggedIn, isFalse);
@@ -268,4 +285,76 @@ void main() {
     },
     skip: _skipOutsideTempDirs,
   );
+
+  test(
+    'failed activation restores the previous session and cookie',
+    () async {
+      final api = _FakeApiService();
+      final (container, notifier) = await startWithSessionA(api, cookie: 'old');
+      final previous = StorageService.getString('current_user');
+      expect(
+        await notifier.login('other', 'pw', _hostA, 'new', accountId: 9999),
+        isFalse,
+      );
+      expectStillOnServerA(
+        container,
+        api,
+        cookie: 'old',
+        error: 'Login failed',
+      );
+      expect(StorageService.getString('current_user'), previous);
+    },
+    skip: _skipOutsideTempDirs,
+  );
+
+  test('readers see one complete session during activation', () async {
+    final api = _FakeApiService();
+    await startWithSessionA(api, cookie: 'original');
+    await StorageService.saveSession({
+      'server_host': _hostB,
+      'auth_token': 'other',
+      'current_user': '{"name":"other"}',
+      'server_cookie': 'new',
+    }, () async {
+      expect(StorageService.getString('server_host'), _hostA);
+      expect(StorageService.getString('auth_token'), _tokenA);
+      expect(StorageService.getMap('current_user')?['name'], 'alice');
+      expect(StorageService.serverCookieHeaders['Cookie'], 'original');
+    });
+    expect(StorageService.getString('server_host'), _hostB);
+    expect(StorageService.getString('auth_token'), 'other');
+    expect(StorageService.serverCookieHeaders['Cookie'], 'new');
+  });
+
+  test('a late failure cannot undo a later success', () async {
+    final api = _FakeApiService()..pending = Completer();
+    final (container, notifier) = await startWithSessionA(
+      api,
+      cookie: 'original',
+    );
+    final first = notifier.login('slow', 'pw', _hostB, 'ignored');
+    expect(api.currentHost, _hostA);
+    expect(StorageService.getString('server_cookie'), 'original');
+    expect(await notifier.login('new', 'pw', _hostA, 'new-cookie'), isTrue);
+    api.pending!.completeError(StateError('late'));
+    expect(await first, isFalse);
+    expect(container.read(authProvider).currentUser?.name, 'new');
+    expect(container.read(authProvider).error, isNull);
+    expect(StorageService.getString('server_cookie'), 'new-cookie');
+  }, skip: _skipOutsideTempDirs);
+
+  test('logout supersedes pending login, including late success', () async {
+    final api = _FakeApiService()..pending = Completer();
+    final (container, notifier) = await startWithSessionA(api);
+    final first = notifier.login('slow', 'pw', _hostB, 'ignored');
+    await notifier.logout();
+    api.pending!.complete({
+      'token': 'unused',
+      'user': {'name': 'slow'},
+    });
+    expect(await first, isFalse);
+    expect(api.currentHost, isNull);
+    expect(container.read(authProvider).isLoggedIn, isFalse);
+    expect(StorageService.getString('server_host'), isNull);
+  });
 }

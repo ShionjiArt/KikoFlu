@@ -1,8 +1,11 @@
+import 'dart:io';
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:kikoeru_flutter/src/models/audio_track.dart';
+import 'package:kikoeru_flutter/src/models/playback_repeat_mode.dart';
 import 'package:kikoeru_flutter/src/providers/audio_provider.dart';
 import 'package:kikoeru_flutter/src/services/audio_player_service.dart';
 
@@ -22,6 +25,7 @@ class _Player extends Fake implements AudioPlayer {
   int plays = 0;
   int seeks = 0;
   int loads = 0;
+  bool finishFirstLoad = false;
   Completer<Duration?>? loading;
   Completer<void>? seeking;
 
@@ -34,15 +38,13 @@ class _Player extends Fake implements AudioPlayer {
   @override
   Stream<PlayerState> get playerStateStream => states.stream;
   @override
+  Duration position = Duration.zero;
+  @override
+  Duration get duration => const Duration(minutes: 10);
+  @override
   Stream<Duration> get positionStream => const Stream.empty();
   @override
   Stream<Duration?> get durationStream => const Stream.empty();
-  // On macOS the service polls position and duration every 500 ms to detect
-  // completion; without these the poll throws once fake time advances.
-  @override
-  Duration get position => Duration.zero;
-  @override
-  Duration? get duration => null;
 
   void complete() {
     processingState = ProcessingState.completed;
@@ -64,6 +66,7 @@ class _Player extends Fake implements AudioPlayer {
   @override
   Future<void> seek(Duration? position, {int? index}) async {
     seeks++;
+    this.position = position ?? Duration.zero;
     await seeking?.future;
     processingState = ProcessingState.ready;
   }
@@ -79,6 +82,10 @@ class _Player extends Fake implements AudioPlayer {
     loads++;
     await loading?.future;
     processingState = ProcessingState.ready;
+    if (finishFirstLoad && loads == 1) {
+      complete();
+      await Future<void>.value();
+    }
     return const Duration(minutes: 10);
   }
 
@@ -91,7 +98,8 @@ class _Player extends Fake implements AudioPlayer {
 
 // Keep persistence out of these tests while exercising the real playback logic.
 class _Service extends AudioPlayerService {
-  _Service(super.player, {required super.queue}) : super.forTesting();
+  _Service(super.player, {required super.queue, super.shuffleRandom})
+    : super.forTesting();
 
   @override
   Future<void> persistPlaybackPosition() async {}
@@ -100,7 +108,96 @@ class _Service extends AudioPlayerService {
 }
 
 void main() {
-  for (final mode in LoopMode.values) {
+  testWidgets(
+    'short track ending during automatic load advances exactly once',
+    (tester) async {
+      const third = AudioTrack(
+        id: '3',
+        title: 'Third',
+        url: 'https://example.test/3',
+      );
+      final player = _Player()..finishFirstLoad = true;
+      final service = _Service(player, queue: [_first, _second, third]);
+      player.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(service.currentTrack, third);
+      expect(player.loads, 2);
+      expect(player.playing, isTrue);
+      await service.dispose();
+    },
+  );
+
+  testWidgets('failed automatic advance pauses at the original track', (
+    tester,
+  ) async {
+    final player = _Player()..loading = Completer();
+    final service = _Service(player, queue: [_first, _second]);
+    player.complete();
+    await tester.pump();
+    player.loading!.completeError(StateError('cannot open next track'));
+    await tester.pump();
+    expect(player.playing, isFalse);
+    expect(service.currentIndex, 0);
+    await service.dispose();
+  });
+
+  testWidgets(
+    'macOS replays from the start after timer pauses at EOF',
+    (tester) async {
+      final player = _Player();
+      final service = _Service(player, queue: [_first, _second]);
+      final timer = SleepTimerController(
+        service,
+        pause: service.pause,
+        now: tester.binding.clock.now,
+      );
+      timer.setTimer(const Duration(seconds: 1), finishCurrentTrack: true);
+      await tester.pump(const Duration(seconds: 1));
+      player.complete();
+      await tester.pump();
+      expect(player.playing, isFalse);
+      await service.play();
+      expect(player.seeks, 1);
+      expect(player.playing, isTrue);
+      expect(service.currentIndex, 0);
+      player.complete();
+      await tester.pump();
+      expect(service.currentIndex, 1);
+      timer.dispose();
+      await service.dispose();
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  testWidgets(
+    'macOS replays after the position fallback pauses a ready player',
+    (tester) async {
+      final player = _Player();
+      final service = _Service(player, queue: [_first, _second]);
+      final timer = SleepTimerController(
+        service,
+        pause: service.pause,
+        now: tester.binding.clock.now,
+      );
+      timer.setTimer(const Duration(seconds: 1), finishCurrentTrack: true);
+      await tester.pump(const Duration(seconds: 1));
+      player.position = player.duration - const Duration(milliseconds: 20);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(player.processingState, ProcessingState.ready);
+      expect(player.playing, isFalse);
+      await service.play();
+      expect(player.seeks, 1);
+      expect(player.position, Duration.zero);
+      expect(player.playing, isTrue);
+      timer.dispose();
+      await service.dispose();
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  for (final mode in PlaybackRepeatMode.values) {
     testWidgets('normal playback still advances or repeats in $mode', (
       tester,
     ) async {
@@ -110,8 +207,8 @@ void main() {
       player.complete();
       await tester.pump();
       expect(player.plays, 1);
-      expect(player.seeks, mode == LoopMode.one ? 1 : 0);
-      expect(player.loads, mode == LoopMode.one ? 0 : 1);
+      expect(player.seeks, mode == PlaybackRepeatMode.one ? 1 : 0);
+      expect(player.loads, mode == PlaybackRepeatMode.one ? 0 : 1);
       await service.dispose();
     });
 
@@ -141,6 +238,42 @@ void main() {
       await service.dispose();
     });
   }
+
+  testWidgets('shuffle visits the whole queue before repeating', (
+    tester,
+  ) async {
+    const third = AudioTrack(
+      id: '3',
+      title: 'Third',
+      url: 'https://example.test/3',
+    );
+    final player = _Player();
+    final service = _Service(
+      player,
+      queue: [_first, _second, third],
+      shuffleRandom: Random(0),
+    );
+    await service.setRepeatMode(PlaybackRepeatMode.shuffle);
+
+    await service.skipToNext();
+    expect(service.currentTrack, third);
+    await service.skipToPrevious();
+    expect(service.currentTrack, _first);
+
+    player.complete();
+    await tester.pump();
+    expect(service.currentTrack, third);
+    await service.skipToNext();
+    expect(service.currentTrack, _second);
+    await service.skipToNext();
+    expect(service.currentTrack, _first);
+    expect(service.queue, [_first, _second, third]);
+
+    await service.setRepeatMode(PlaybackRepeatMode.off);
+    await service.skipToNext();
+    expect(service.currentTrack, _second);
+    await service.dispose();
+  });
 
   testWidgets(
     'timer pause during next-track loading is not undone by autoplay',
@@ -176,7 +309,7 @@ void main() {
       pause: service.pause,
       now: tester.binding.clock.now,
     );
-    await service.setRepeatMode(LoopMode.one);
+    await service.setRepeatMode(PlaybackRepeatMode.one);
     timer.setTimer(const Duration(seconds: 5));
     player.complete();
     await tester.pump();

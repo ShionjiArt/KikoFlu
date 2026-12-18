@@ -23,7 +23,9 @@ class KikoeruApiService {
   String _order = 'create_date';
   String _sort = 'desc'; // 默认降序排列
 
-  KikoeruApiService() {
+  final String? _attemptCookie;
+
+  KikoeruApiService({String? attemptCookie}) : _attemptCookie = attemptCookie {
     _dio = Dio();
     _setupInterceptors();
   }
@@ -45,7 +47,12 @@ class KikoeruApiService {
           options.headers['Accept-Encoding'] = 'gzip';
 
           // 如果配置了服务器Cookie则添加到请求头中
-          options.headers.addAll(StorageService.serverCookieHeaders);
+          final cookie = _attemptCookie;
+          if (cookie == null) {
+            options.headers.addAll(StorageService.serverCookieHeaders);
+          } else if (cookie.isNotEmpty) {
+            options.headers['Cookie'] = cookie;
+          }
 
           // Add Authorization header if token exists
           // Only exclude for POST requests to auth endpoints (login/register)
@@ -104,7 +111,16 @@ class KikoeruApiService {
     );
   }
 
-  /// The token and host currently in use, so a failed login can put them back.
+  // 登录验证期间不改动当前账号正在使用的客户端。
+  KikoeruApiService forAuthentication(String? cookie) =>
+      KikoeruApiService(attemptCookie: cookie ?? '');
+
+  void clearSession() {
+    _host = null;
+    _token = null;
+    _dio.options.baseUrl = '';
+  }
+
   String? get currentToken => _token;
   String? get currentHost => _host;
 
@@ -1259,6 +1275,44 @@ class KikoeruApiService {
       return tracks;
     } catch (e) {
       throw KikoeruApiException('Failed to get tracks', e);
+    }
+  }
+
+  // 歌词 API（Kikoeru 2.x：query-lrc / fetch-lrc / check-lrc，包含 AI 生成歌词）
+  /// 返回 {result, lyricList:[{title,hash,ext,isAI,matchLevel,...}]} 或 null。
+  Future<Map<String, dynamic>?> queryLrc(int workId, int trackIndex) async {
+    try {
+      final r = await _dio.get('/api/media/query-lrc/$workId/$trackIndex');
+      final d = r.data;
+      return (d is Map) ? Map<String, dynamic>.from(d) : null;
+    } catch (e) {
+      _logOutput('query-lrc 失败: $e');
+      return null;
+    }
+  }
+
+  /// 返回 {result, hash, lyricExtension, lrc:[{time(ms),text,...}]} 或 null。
+  Future<Map<String, dynamic>?> fetchLrc(int workId, String hash, bool isAI) async {
+    try {
+      final r =
+          await _dio.get('/api/media/fetch-lrc/$workId/$hash/${isAI ? 1 : 0}');
+      final d = r.data;
+      return (d is Map) ? Map<String, dynamic>.from(d) : null;
+    } catch (e) {
+      _logOutput('fetch-lrc 失败: $e');
+      return null;
+    }
+  }
+
+  /// 一次性择优（本地+AI），返回 {result, hash, lyricExtension, lrc:[...]} 或 null。
+  Future<Map<String, dynamic>?> checkLrc(int workId, int trackIndex) async {
+    try {
+      final r = await _dio.get('/api/media/check-lrc/$workId/$trackIndex');
+      final d = r.data;
+      return (d is Map) ? Map<String, dynamic>.from(d) : null;
+    } catch (e) {
+      _logOutput('check-lrc 失败: $e');
+      return null;
     }
   }
 
