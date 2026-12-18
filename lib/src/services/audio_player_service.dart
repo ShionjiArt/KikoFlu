@@ -10,8 +10,10 @@ import 'package:path/path.dart' as p;
 import 'package:smtc_windows/smtc_windows.dart';
 
 import '../models/audio_track.dart';
+import '../models/playback_repeat_mode.dart';
 import '../models/audio_gain_settings.dart';
 import 'cache_service.dart';
+import 'floating_lyric_service.dart';
 import 'caching_stream_audio_source.dart';
 import 'audio_haptics_service.dart';
 import 'log_service.dart';
@@ -29,7 +31,7 @@ class AudioPlayerService {
   static AudioPlayerService get instance =>
       _instance ??= AudioPlayerService._();
 
-  AudioPlayerService._() {
+  AudioPlayerService._() : _shuffleRandom = math.Random() {
     if (Platform.isAndroid) {
       _androidLoudnessEnhancer = AndroidLoudnessEnhancer();
       _player = AudioPlayer(
@@ -46,7 +48,8 @@ class AudioPlayerService {
   AudioPlayerService.forTesting(
     AudioPlayer player, {
     List<AudioTrack> queue = const [],
-  }) {
+    math.Random? shuffleRandom,
+  }) : _shuffleRandom = shuffleRandom ?? math.Random() {
     _player = player;
     _queue.addAll(queue);
     _setupPlayerListeners();
@@ -58,7 +61,9 @@ class AudioPlayerService {
   final List<AudioTrack> _queue = [];
   int _currentIndex = 0;
   AudioHandler? _audioHandler;
-  LoopMode _appLoopMode = LoopMode.off; // Track loop mode at app level
+  PlaybackRepeatMode _repeatMode = PlaybackRepeatMode.off;
+  final List<int> _shuffleOrder = [];
+  final math.Random _shuffleRandom;
   String? _tempPlaybackFilePath; // 临时音频副本路径，用于规避字幕冲突
   Directory? _tempAudioDirectory;
   bool _isSwitchingTrack = false; // Flag to indicate track switching state
@@ -72,6 +77,9 @@ class AudioPlayerService {
   bool _sessionCompleted = false;
   bool _handlingTrackCompletion = false;
   int _pauseGeneration = 0;
+  int _loadGeneration = 0;
+  int _historyRequest = 0;
+  AudioTrack? _readyTrack;
   String? _sessionOwnerKey;
 
   // 下一首预加载：剩余时长低于此阈值时提前缓存下一首，避免切歌空档
@@ -268,7 +276,9 @@ class AudioPlayerService {
 
     // Listen to player state changes
     _player.playerStateStream.listen((state) {
-      if (state.playing && state.processingState == ProcessingState.completed) {
+      if (!_isSwitchingTrack &&
+          state.playing &&
+          state.processingState == ProcessingState.completed) {
         if (Platform.isMacOS) {
           // macOS: Use dedicated handler to prevent duplicate triggers
           if (!_completionHandled) {
@@ -297,7 +307,8 @@ class AudioPlayerService {
         }
 
         // Fallback: detect completion when position reaches duration
-        if (duration != null &&
+        if (!_isSwitchingTrack &&
+            duration != null &&
             position >= duration - const Duration(milliseconds: 100) &&
             _player.playing &&
             !_completionHandled) {
@@ -374,41 +385,78 @@ class AudioPlayerService {
     }
   }
 
+  // 历史卡需要先异步获取目录和解析地址，这期间还没有开始加载音源。
+  bool Function() beginHistoryResume() {
+    final history = ++_historyRequest;
+    final load = _loadGeneration;
+    final pause = _pauseGeneration;
+    return () => history == _historyRequest &&
+        load == _loadGeneration &&
+        pause == _pauseGeneration;
+  }
+
   // Queue management
-  Future<void> updateQueue(
+  Future<bool> playQueue(
+    List<AudioTrack> tracks, {
+    int startIndex = 0,
+    Duration? initialPosition,
+  }) async {
+    final pause = _pauseGeneration;
+    final request = await _replaceQueue(tracks, startIndex: startIndex);
+    if (request == null ||
+        request != _loadGeneration ||
+        pause != _pauseGeneration) {
+      return false;
+    }
+    bool current() => request == _loadGeneration && pause == _pauseGeneration;
+    if (initialPosition != null) {
+      await seek(initialPosition);
+      if (!current()) return false;
+    }
+    await play();
+    return current();
+  }
+
+  Future<int?> _replaceQueue(
     List<AudioTrack> tracks, {
     int startIndex = 0,
   }) async {
     if (tracks.isEmpty) {
       await clearQueue();
-      return;
+      return null;
     }
 
     _sessionCompleted = false;
     _sessionOwnerKey = _currentSessionOwnerKey();
+    final request = ++_loadGeneration;
+    _readyTrack = null;
     _queue.clear();
     _queue.addAll(tracks);
     _currentIndex = startIndex.clamp(0, tracks.length - 1);
-
+    _shuffleOrder.clear();
     _queueController.add(List.from(_queue));
-
-    // Load the current track
-    if (tracks.isNotEmpty && _currentIndex < tracks.length) {
-      try {
-        await _loadTrack(tracks[_currentIndex]);
-      } catch (_) {
-        await clearQueue();
-        rethrow;
-      }
+    try {
+      await _loadTrack(tracks[_currentIndex], request);
+      return request;
+    } catch (_) {
+      if (request != _loadGeneration) return null;
+      await clearQueue();
+      rethrow;
     }
   }
 
   Future<void> clearQueue() async {
+    final request = ++_loadGeneration;
+    _readyTrack = null;
+    _isSwitchingTrack = false;
+    _trackLoadingController.add(false);
     _queue.clear();
+    _shuffleOrder.clear();
     _currentIndex = 0;
     _queueController.add(const []);
     _currentTrackController.add(null);
     await stop();
+    if (request != _loadGeneration) return;
     if (_audioHandler case final _AudioPlayerHandler handler) {
       handler.mediaItem.add(null);
     }
@@ -416,7 +464,8 @@ class AudioPlayerService {
   }
 
   Future<void> _loadTrack(
-    AudioTrack track, {
+    AudioTrack track,
+    int request, {
     bool emitCurrentTrack = true,
   }) async {
     final localPath = LocalFileUrl.pathFromUrl(track.url);
@@ -450,7 +499,9 @@ class AudioPlayerService {
     try {
       // 清理上一首歌创建的临时文件
       await _cleanupTempPlaybackFile();
+      if (request != _loadGeneration) return;
       await _hapticsService.stop();
+      if (request != _loadGeneration) return;
 
       String? audioFilePath;
       String? fallbackStreamUrl;
@@ -470,15 +521,19 @@ class AudioPlayerService {
               track.hash != null &&
               localPath.toLowerCase().endsWith('.audio') &&
               await CacheService.isAudioCachePath(localPath, track.hash!);
+          if (request != _loadGeneration) return;
           if (isCachedAudio) {
-            loaded = await _tryPlayCachedAudio(localPath, track);
+            loaded = await _tryPlayCachedAudio(localPath, track, request);
             if (!loaded) {
               fallbackStreamUrl = _remoteAudioUrlForHash(track.hash!);
             }
           } else {
             final playbackPath =
-                await _prepareLocalPlaybackPath(localPath) ?? localPath;
+                await _prepareLocalPlaybackPath(localPath, request) ??
+                localPath;
+            if (request != _loadGeneration) return;
             await _player.setFilePath(playbackPath);
+            if (request != _loadGeneration) return;
             await _prepareHapticsForDownloadedFile(
               track,
               downloadPath: localPath,
@@ -493,24 +548,29 @@ class AudioPlayerService {
       }
 
       // 如果不是本地文件，且有 hash，尝试使用缓存
+      if (request != _loadGeneration) return;
       if (!loaded && track.hash != null && track.hash!.isNotEmpty) {
         final streamUrl = fallbackStreamUrl ?? track.url;
         audioFilePath = await CacheService.settleAudioCacheDownload(
           track.hash!,
         );
 
+        if (request != _loadGeneration) return;
         if (audioFilePath != null) {
-          loaded = await _tryPlayCachedAudio(audioFilePath, track);
+          loaded = await _tryPlayCachedAudio(audioFilePath, track, request);
         }
 
         if (!loaded) {
           try {
+            if (request != _loadGeneration) return;
             await CacheService.resetAudioCachePartial(track.hash!);
+            if (request != _loadGeneration) return;
             final source = CachingStreamAudioSource(
               uri: Uri.parse(streamUrl),
               hash: track.hash!,
             );
             await _player.setAudioSource(source);
+            if (request != _loadGeneration) return;
             unawaited(_hapticsService.prepareForTrack(track));
             _log.captureOutput('[Audio] 流式播放并写入缓存: ${track.title}');
             loaded = true;
@@ -522,7 +582,9 @@ class AudioPlayerService {
 
       if (!loaded) {
         final streamUrl = fallbackStreamUrl ?? track.url;
+        if (request != _loadGeneration) return;
         await _player.setUrl(streamUrl);
+        if (request != _loadGeneration) return;
         unawaited(_hapticsService.prepareForTrack(track));
         _log.captureOutput('[Audio] 流式播放: $streamUrl');
       }
@@ -530,6 +592,7 @@ class AudioPlayerService {
       // Do not replace system Now Playing metadata until the source itself is
       // known to be usable. Metadata failure must not invalidate playable audio.
       try {
+        if (request != _loadGeneration) return;
         await _updateMediaItem(
           track,
           privacyEnabled: _privacyEnabled,
@@ -544,13 +607,17 @@ class AudioPlayerService {
       _log.captureOutput('Error loading audio source: $e');
       rethrow;
     } finally {
-      _isSwitchingTrack = false;
-      _trackLoadingController.add(false);
-      _updatePlaybackState();
+      if (request == _loadGeneration) {
+        _isSwitchingTrack = false;
+        _trackLoadingController.add(false);
+        _updatePlaybackState();
+      }
     }
 
     // Publish and persist only after the source is ready. A failed URL or a
     // missing local file must never become the app's current resumable track.
+    if (request != _loadGeneration) return;
+    _readyTrack = track;
     if (emitCurrentTrack) {
       _currentTrackController.add(track);
     }
@@ -567,6 +634,7 @@ class AudioPlayerService {
     String customTitle = '正在播放音频',
   }) async {
     if (_audioHandler == null) return;
+    final request = _loadGeneration;
 
     // 应用防社死设置
     String displayTitle = track.title;
@@ -598,6 +666,7 @@ class AudioPlayerService {
       }
     }
 
+    if (request != _loadGeneration) return;
     (_audioHandler as _AudioPlayerHandler).mediaItem.add(
       MediaItem(
         id: track.id,
@@ -633,28 +702,28 @@ class AudioPlayerService {
     _handlingTrackCompletion = true;
     try {
       final pauseGeneration = _pauseGeneration;
+      final request = _loadGeneration;
+      bool current() =>
+          request == _loadGeneration && pauseGeneration == _pauseGeneration;
       _trackEndController.add(null);
-      if (pauseGeneration != _pauseGeneration) return;
-      if (_appLoopMode == LoopMode.one) {
+      if (!current()) return;
+      final nextIndex = _adjacentIndex(1);
+      if (_repeatMode == PlaybackRepeatMode.one) {
         // Single track repeat - replay current track
         // macOS: Reset completion flag before replaying to allow next completion detection
         if (Platform.isMacOS) {
           _completionHandled = false;
         }
         await seek(Duration.zero);
-        if (pauseGeneration != _pauseGeneration) return;
+        if (!current()) return;
         unawaited(play());
-      } else if (_currentIndex < _queue.length - 1) {
-        // Has next track - play it
-        await _switchToIndexAndPlay(_currentIndex + 1);
-      } else if (_appLoopMode == LoopMode.all && _queue.isNotEmpty) {
-        // List repeat - go back to first track
-        await _switchToIndexAndPlay(0);
+      } else if (nextIndex != null) {
+        await _switchToIndexAndPlay(nextIndex, automatic: true);
       } else {
         // A naturally completed non-looping queue must not reappear next launch.
         _sessionCompleted = true;
         await pause();
-        await _clearPlaybackSession();
+        if (request == _loadGeneration) await _clearPlaybackSession();
       }
     } catch (e) {
       _log.captureOutput('[Audio] Failed to advance playback queue: $e');
@@ -669,14 +738,15 @@ class AudioPlayerService {
   void _maybePreloadNextTrack(Duration position, Duration? duration) {
     final threshold = _preloadThreshold;
     if (threshold == null || threshold <= Duration.zero) return;
-    if (_appLoopMode == LoopMode.one) return;
+    if (_repeatMode == PlaybackRepeatMode.one) return;
     if (duration == null || duration <= Duration.zero) return;
 
     final remaining = duration - position;
     if (remaining > threshold) return;
 
-    if (!hasNext) return;
-    final nextTrack = _queue[_currentIndex + 1];
+    final nextIndex = _adjacentIndex(1);
+    if (nextIndex == null || nextIndex == _currentIndex) return;
+    final nextTrack = _queue[nextIndex];
 
     final hash = nextTrack.hash;
     final url = nextTrack.url;
@@ -748,7 +818,7 @@ class AudioPlayerService {
       final processingState = _player.processingState;
       final playing = _player.playing;
 
-      if (playing && !_completionHandled) {
+      if (playing && !_isSwitchingTrack && !_completionHandled) {
         // Check if track is completed
         if (processingState == ProcessingState.completed) {
           _completionHandled = true;
@@ -765,6 +835,14 @@ class AudioPlayerService {
 
   // Playback controls
   Future<void> play() async {
+    _historyRequest++;
+    final request = _loadGeneration;
+    final pause = _pauseGeneration;
+    // 位置兜底也会在 ready 状态触发曲终。换曲和主动定位都会重置标记。
+    if (Platform.isMacOS && _completionHandled && !_player.playing) {
+      await seek(Duration.zero);
+      if (request != _loadGeneration || pause != _pauseGeneration) return;
+    }
     _sessionCompleted = false;
 
     // macOS specific: Ensure completion check timer is running
@@ -780,12 +858,16 @@ class AudioPlayerService {
     }
     await persistPlaybackPosition();
 
-    // macOS specific: Check if track completed immediately (workaround for immediate completion bug)
-    if (Platform.isMacOS &&
-        _player.processingState == ProcessingState.completed) {
+    // 短曲可能在加载封面期间播完，切换中忽略的完成事件不会由 play 再次发出。
+    // 等本轮切歌返回，再核对当前音源、暂停及实际播放状态，避免重复前进。
+    if (_player.processingState == ProcessingState.completed) {
       Future.delayed(const Duration(milliseconds: 100), () {
-        if (!_completionHandled) {
-          _completionHandled = true;
+        if (request == _loadGeneration &&
+            pause == _pauseGeneration &&
+            _player.playing &&
+            _player.processingState == ProcessingState.completed &&
+            (!Platform.isMacOS || !_completionHandled)) {
+          if (Platform.isMacOS) _completionHandled = true;
           unawaited(_handleTrackCompletion());
         }
       });
@@ -821,7 +903,9 @@ class AudioPlayerService {
     if (Platform.isMacOS) {
       _completionHandled = false;
     }
+    final request = _loadGeneration;
     await _player.seek(position);
+    if (request != _loadGeneration) return;
     _hapticsService.seek(position);
     _updatePlaybackState();
     await persistPlaybackPosition();
@@ -832,32 +916,20 @@ class AudioPlayerService {
     final totalDuration = _player.duration;
     if (totalDuration != null) {
       final newPosition = currentPosition + duration;
-      await _player.seek(
-        newPosition > totalDuration ? totalDuration : newPosition,
-      );
-      _updatePlaybackState();
-      await persistPlaybackPosition();
+      await seek(newPosition > totalDuration ? totalDuration : newPosition);
     }
   }
 
   Future<void> seekBackward(Duration duration) async {
     final currentPosition = _player.position;
     final newPosition = currentPosition - duration;
-    await _player.seek(
-      newPosition < Duration.zero ? Duration.zero : newPosition,
-    );
-    _updatePlaybackState();
-    await persistPlaybackPosition();
+    await seek(newPosition < Duration.zero ? Duration.zero : newPosition);
   }
 
   Future<void> skipToNext() async {
-    if (_queue.isNotEmpty && _currentIndex < _queue.length - 1) {
-      await _switchToIndexAndPlay(_currentIndex + 1);
-    } else if (_queue.isNotEmpty && _appLoopMode != LoopMode.off) {
-      // 列表循环和单曲循环时，界面上的「下一首」一直可点：最后一首手动切到
-      // 下一首时回到第一首（列表循环下与自动播完一致；单曲循环自动播完时
-      // 仍重播当前曲目，只有手动切歌才会换曲）
-      await _switchToIndexAndPlay(0);
+    final nextIndex = _adjacentIndex(1);
+    if (nextIndex != null) {
+      await _switchToIndexAndPlay(nextIndex);
     } else {
       // No next track available
       throw Exception('没有下一首可播放');
@@ -865,33 +937,41 @@ class AudioPlayerService {
   }
 
   Future<void> skipToPrevious() async {
-    if (_queue.isNotEmpty && _currentIndex > 0) {
-      await _switchToIndexAndPlay(_currentIndex - 1);
-    } else if (_queue.isNotEmpty && _appLoopMode != LoopMode.off) {
-      // 循环模式下第一首的「上一首」跳到最后一首
-      await _switchToIndexAndPlay(_queue.length - 1);
+    final previousIndex = _adjacentIndex(-1);
+    if (previousIndex != null) {
+      await _switchToIndexAndPlay(previousIndex);
     } else {
       // No previous track available
       throw Exception('没有上一首可播放');
     }
   }
 
-  Future<void> skipToIndex(int index) async {
-    if (index >= 0 && index < _queue.length) {
-      await _switchToIndexAndPlay(index);
-    }
+  Future<bool> skipToIndex(int index) async {
+    if (index < 0 || index >= _queue.length) return false;
+    return _switchToIndexAndPlay(index);
   }
 
-  Future<void> _switchToIndexAndPlay(int index) async {
+  Future<bool> _switchToIndexAndPlay(
+    int index, {
+    bool automatic = false,
+  }) async {
+    final request = ++_loadGeneration;
     final pauseGeneration = _pauseGeneration;
-    final previousIndex = _currentIndex;
+    final previous = _readyTrack ??= _queue[_currentIndex];
     _currentIndex = index;
     try {
-      await _loadTrack(_queue[_currentIndex]);
-      if (pauseGeneration != _pauseGeneration) return;
+      await _loadTrack(_queue[index], request);
+      if (request != _loadGeneration || pauseGeneration != _pauseGeneration) {
+        return false;
+      }
       await play();
+      return request == _loadGeneration && pauseGeneration == _pauseGeneration;
     } catch (_) {
-      _currentIndex = previousIndex;
+      if (request == _loadGeneration) {
+        final previousIndex = _queue.indexOf(previous);
+        if (previousIndex >= 0) _currentIndex = previousIndex;
+        if (automatic && _player.playing) await pause();
+      }
       rethrow;
     }
   }
@@ -905,13 +985,11 @@ class AudioPlayerService {
         : null;
 
     _queue.removeAt(index);
+    _shuffleOrder.clear();
     _queueController.add(List.from(_queue));
 
     if (_queue.isEmpty) {
-      _currentIndex = 0;
-      await stop();
-      _currentTrackController.add(null);
-      await _clearPlaybackSession();
+      await clearQueue();
       return;
     }
 
@@ -919,8 +997,8 @@ class AudioPlayerService {
       if (_currentIndex >= _queue.length) {
         _currentIndex = _queue.length - 1;
       }
-      await _loadTrack(_queue[_currentIndex]);
-      await play();
+      _readyTrack = null;
+      await _switchToIndexAndPlay(_currentIndex);
       return;
     }
 
@@ -956,6 +1034,7 @@ class AudioPlayerService {
 
     final track = _queue.removeAt(oldIndex);
     _queue.insert(newIndex, track);
+    _shuffleOrder.clear();
 
     if (currentTrackId != null) {
       final updatedIndex = _queue.indexWhere(
@@ -975,7 +1054,8 @@ class AudioPlayerService {
     if (tracks.isEmpty) return indexMap;
 
     if (_queue.isEmpty) {
-      await updateQueue(tracks);
+      final request = await _replaceQueue(tracks);
+      if (request != _loadGeneration) return indexMap;
       for (var i = 0; i < _queue.length; i++) {
         indexMap[_queue[i].id] = i;
       }
@@ -1003,6 +1083,7 @@ class AudioPlayerService {
     }
 
     if (appended) {
+      _shuffleOrder.clear();
       _queueController.add(List.from(_queue));
       await persistPlaybackSession();
     }
@@ -1076,7 +1157,9 @@ class AudioPlayerService {
   }
 
   Future<void> restorePlaybackSession() async {
+    final request = _loadGeneration;
     final snapshot = await _playbackSessionStore.load();
+    if (request != _loadGeneration) return;
     if (snapshot == null) return;
     final currentOwnerKey = _currentSessionOwnerKey();
     if (currentOwnerKey == null || snapshot.ownerKey != currentOwnerKey) {
@@ -1096,7 +1179,8 @@ class AudioPlayerService {
       _log.captureOutput(
         '[AudioSession] Loading restored source at index=$_currentIndex',
       );
-      await _loadTrack(_queue[_currentIndex], emitCurrentTrack: false);
+      await _loadTrack(_queue[_currentIndex], request, emitCurrentTrack: false);
+      if (request != _loadGeneration) return;
 
       var restoredPosition = snapshot.position;
       final trackDuration = _player.duration;
@@ -1106,6 +1190,7 @@ class AudioPlayerService {
         restoredPosition = trackDuration - const Duration(milliseconds: 1);
       }
       await _player.seek(restoredPosition);
+      if (request != _loadGeneration) return;
       _lastSessionPositionMs = restoredPosition.inMilliseconds;
       _updatePlaybackState();
       _currentTrackController.add(_queue[_currentIndex]);
@@ -1114,6 +1199,7 @@ class AudioPlayerService {
         'index=$_currentIndex position=${restoredPosition.inMilliseconds}ms',
       );
     } catch (error) {
+      if (request != _loadGeneration) return;
       _log.captureOutput('[AudioSession] Failed to restore session: $error');
       await clearQueue();
     } finally {
@@ -1179,20 +1265,33 @@ class AudioPlayerService {
   List<AudioTrack> get queue => List.unmodifiable(_queue);
   int get currentIndex => _currentIndex;
 
-  bool get hasNext => _currentIndex < _queue.length - 1;
-  bool get hasPrevious => _currentIndex > 0;
+  bool get hasNext => _adjacentIndex(1) != null;
+  bool get hasPrevious => _adjacentIndex(-1) != null;
 
-  // Audio settings
-  Future<void> setRepeatMode(LoopMode mode) async {
-    // Store the mode at app level
-    _appLoopMode = mode;
-    // Always keep the player's loop mode off to prevent single-track looping
-    // We handle all repeat logic in the app layer via playerStateStream listener
-    await _player.setLoopMode(LoopMode.off);
+  int? _adjacentIndex(int offset) {
+    if (_queue.isEmpty) return null;
+
+    if (_repeatMode == PlaybackRepeatMode.shuffle) {
+      if (_shuffleOrder.isEmpty) {
+        _shuffleOrder.addAll(List.generate(_queue.length, (index) => index));
+        _shuffleOrder.shuffle(_shuffleRandom);
+      }
+      final position = _shuffleOrder.indexOf(_currentIndex);
+      return _shuffleOrder[(position + offset) % _shuffleOrder.length];
+    }
+
+    final index = _currentIndex + offset;
+    // Single-track repeat only affects automatic completion, not manual skips.
+    if (_repeatMode != PlaybackRepeatMode.off) return index % _queue.length;
+    return index >= 0 && index < _queue.length ? index : null;
   }
 
-  Future<void> setShuffleMode(bool enabled) async {
-    await _player.setShuffleModeEnabled(enabled);
+  // just_audio loads one source at a time. Queue repeat and shuffle are
+  // handled here so manual skips, completion, and preloading use one order.
+  Future<void> setRepeatMode(PlaybackRepeatMode mode) async {
+    await _player.setLoopMode(LoopMode.off);
+    if (_repeatMode != mode) _shuffleOrder.clear();
+    _repeatMode = mode;
   }
 
   Future<void> setVolume(double volume) async {
@@ -1294,6 +1393,7 @@ class AudioPlayerService {
 
   // Cleanup
   Future<void> dispose() async {
+    ++_loadGeneration;
     await persistPlaybackPosition();
     _completionCheckTimer?.cancel();
     await _hapticsService.stop();
@@ -1346,18 +1446,20 @@ class AudioPlayerService {
     if (_tempPlaybackFilePath == null) return;
     try {
       final tempFile = File(_tempPlaybackFilePath!);
+      _tempPlaybackFilePath = null;
       if (await tempFile.exists()) {
         await tempFile.delete();
-        _log.captureOutput('[Audio] 已删除临时音频文件: $_tempPlaybackFilePath');
+        _log.captureOutput('[Audio] 已删除临时音频文件: ${tempFile.path}');
       }
     } catch (e) {
       _log.captureOutput('[Audio] 删除临时音频文件失败: $e');
-    } finally {
-      _tempPlaybackFilePath = null;
     }
   }
 
-  Future<String?> _prepareLocalPlaybackPath(String originalPath) async {
+  Future<String?> _prepareLocalPlaybackPath(
+    String originalPath,
+    int request,
+  ) async {
     final lowerPath = originalPath.toLowerCase();
     final shouldInspect =
         lowerPath.endsWith('.wav') ||
@@ -1401,11 +1503,15 @@ class AudioPlayerService {
       // 使用纯 ASCII 文件名：时间戳 + 简单哈希
       final hash = originalPath.hashCode.abs().toRadixString(16);
       final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final newName = 'audio_${timestamp}_$hash$ext';
+      final newName = 'audio_${timestamp}_${request}_$hash$ext';
       final tempPath = p.join(tempDir.path, newName);
 
       try {
         await file.copy(tempPath);
+        if (request != _loadGeneration) {
+          await File(tempPath).delete();
+          return null;
+        }
         _tempPlaybackFilePath = tempPath;
         _log.captureOutput('[Audio] 已复制音频到临时路径: $tempPath');
         return tempPath;
@@ -1424,6 +1530,7 @@ class AudioPlayerService {
   Future<String?> _prepareCachedPlaybackPath(
     String originalPath,
     AudioTrack track,
+    int request,
   ) async {
     if (!(Platform.isIOS || Platform.isMacOS) ||
         !originalPath.toLowerCase().endsWith('.audio')) {
@@ -1439,11 +1546,15 @@ class AudioPlayerService {
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final tempPath = p.join(
       tempDir.path,
-      'cached_audio_${timestamp}_$hash$extension',
+      'cached_audio_${timestamp}_${request}_$hash$extension',
     );
 
     try {
       await file.copy(tempPath);
+      if (request != _loadGeneration) {
+        await File(tempPath).delete();
+        return null;
+      }
       _tempPlaybackFilePath = tempPath;
       _log.captureOutput('[Audio] 使用带扩展名的缓存播放副本: $tempPath');
       return tempPath;
@@ -1453,10 +1564,20 @@ class AudioPlayerService {
     }
   }
 
-  Future<bool> _tryPlayCachedAudio(String cachePath, AudioTrack track) async {
+  Future<bool> _tryPlayCachedAudio(
+    String cachePath,
+    AudioTrack track,
+    int request,
+  ) async {
     try {
-      final playbackPath = await _prepareCachedPlaybackPath(cachePath, track);
+      final playbackPath = await _prepareCachedPlaybackPath(
+        cachePath,
+        track,
+        request,
+      );
+      if (request != _loadGeneration) return false;
       await _player.setFilePath(playbackPath ?? cachePath);
+      if (request != _loadGeneration) return false;
       await _prepareHapticsForDownloadedFile(
         track,
         downloadPath: cachePath,
@@ -1465,6 +1586,7 @@ class AudioPlayerService {
       _log.captureOutput('[Audio] 使用缓存文件播放: ${track.title}');
       return true;
     } catch (error) {
+      if (request != _loadGeneration) return false;
       _log.captureOutput('[Audio] 缓存文件无法播放，清除后回退到远程流: $error');
       try {
         final hash = track.hash;
@@ -1474,7 +1596,7 @@ class AudioPlayerService {
       } catch (invalidateError) {
         _log.captureOutput('[Audio] 清除失效音频缓存失败: $invalidateError');
       }
-      await _cleanupTempPlaybackFile();
+      if (request == _loadGeneration) await _cleanupTempPlaybackFile();
       return false;
     }
   }
@@ -1494,13 +1616,13 @@ class AudioPlayerService {
   }
 
   String? _remoteAudioUrlForHash(String hash) {
-    final host = StorageService.getString('server_host')
-        ?.trim()
-        .replaceFirst(RegExp(r'/+$'), '');
+    final host = StorageService.getString(
+      'server_host',
+    )?.trim().replaceFirst(RegExp(r'/+$'), '');
     if (host == null || host.isEmpty) return null;
 
-    final normalizedHost = host.startsWith('http://') ||
-            host.startsWith('https://')
+    final normalizedHost =
+        host.startsWith('http://') || host.startsWith('https://')
         ? host
         : 'https://$host';
     final token = StorageService.getString('auth_token');
@@ -1548,6 +1670,8 @@ class _AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> onTaskRemoved() async {
+    // 仅移除最近任务时关闭窗口，普通切后台或 Activity 重建继续显示。
+    if (Platform.isAndroid) await FloatingLyricService.instance.hide();
     await stop();
   }
 

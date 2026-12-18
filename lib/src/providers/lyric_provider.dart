@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show Locale;
@@ -15,7 +16,9 @@ import '../services/subtitle_library_service.dart';
 import '../services/subtitle_database.dart';
 import '../services/log_service.dart';
 import '../utils/encoding_utils.dart';
+import '../services/server_lyric_service.dart';
 import '../services/translation_service.dart';
+import '../services/subtitle_translation.dart';
 import '../services/storage_service.dart';
 import 'auth_provider.dart';
 import 'audio_provider.dart';
@@ -36,6 +39,7 @@ class LyricState {
   final int translatedCount;
   final int translationTotal;
   final String? translatedSubtitlePath;
+  final bool isAILyric; // 字幕来自服务器的 AI 生成歌词
 
   LyricState({
     this.lyrics = const [],
@@ -49,6 +53,7 @@ class LyricState {
     this.translatedCount = 0,
     this.translationTotal = 0,
     this.translatedSubtitlePath,
+    this.isAILyric = false,
   });
 
   LyricState copyWith({
@@ -63,6 +68,7 @@ class LyricState {
     int? translatedCount,
     int? translationTotal,
     String? translatedSubtitlePath,
+    bool? isAILyric,
   }) {
     return LyricState(
       lyrics: lyrics ?? this.lyrics,
@@ -77,6 +83,7 @@ class LyricState {
       translationTotal: translationTotal ?? this.translationTotal,
       translatedSubtitlePath:
           translatedSubtitlePath ?? this.translatedSubtitlePath,
+      isAILyric: isAILyric ?? this.isAILyric,
     );
   }
 
@@ -145,6 +152,8 @@ class LyricState {
   }
 }
 
+final lyricTranslationServiceProvider = Provider((ref) => TranslationService());
+
 // 字幕控制器
 class LyricController extends StateNotifier<LyricState> {
   final Ref ref;
@@ -173,6 +182,7 @@ class LyricController extends StateNotifier<LyricState> {
       lyrics: state.lyrics,
       isLoading: true,
       lyricUrl: state.lyricUrl,
+      isAILyric: state.isAILyric,
       timelineOffset: state.timelineOffset,
     );
   }
@@ -205,6 +215,9 @@ class LyricController extends StateNotifier<LyricState> {
     );
 
     try {
+      final session = ServerLyricService.trackIndex(track) == null
+          ? null
+          : ref.read(authProvider);
       // 获取字幕库优先级设置
       final libraryPriority = ref.read(subtitleLibraryPriorityProvider);
       final isLibraryFirst = libraryPriority == SubtitleLibraryPriority.highest;
@@ -239,6 +252,10 @@ class LyricController extends StateNotifier<LyricState> {
           }
         }
 
+        final serverLoaded = await _loadLyricFromServer(track, requestId, session);
+        if (!_isCurrentLoadRequest(requestId)) return;
+        if (serverLoaded) return;
+
         _log.captureOutput('[Lyric] 未找到匹配字幕: track="${track.title}"');
         _setStateForLoadRequest(
           requestId,
@@ -265,6 +282,10 @@ class LyricController extends StateNotifier<LyricState> {
       final workId = track.workId;
 
       if (hash == null || host.isEmpty || workId == null) {
+        // 命中了本地文件但无法流式取回：再尝试服务器歌词（含 AI 歌词）
+        final serverLoaded = await _loadLyricFromServer(track, requestId, session);
+        if (!_isCurrentLoadRequest(requestId)) return;
+        if (serverLoaded) return;
         _setStateForLoadRequest(
           requestId,
           LyricState(lyrics: [], isLoading: false),
@@ -354,89 +375,128 @@ class LyricController extends StateNotifier<LyricState> {
           error: '加载字幕失败: $e',
         ),
       );
+    } finally {
+      if (_isCurrentLoadRequest(requestId) && !state.isLoading &&
+          state.lyrics.isNotEmpty && state.error == null) {
+        unawaited(_autoTranslate(track, requestId));
+      }
     }
+  }
+
+  Future<void> _autoTranslate(AudioTrack track, int requestId) async {
+    try {
+      final enabled = await ref.read(autoTranslateLyricsProvider.notifier).resolvedEnabled();
+      if (!enabled || !_isCurrentLoadRequest(requestId)) return;
+      final locale = await ref.read(lyricTranslationServiceProvider).targetLocale();
+      if (!_isCurrentLoadRequest(requestId) || state.isTranslated ||
+          !ref.read(autoTranslateLyricsProvider) ||
+          !_isSameTrack(track, ref.read(currentTrackProvider).value) ||
+          (locale != null && !state.needsTranslation(locale))) {
+        return;
+      }
+      await translateAndSaveCurrentLyrics(automatic: true);
+    } catch (error) {
+      _log.captureOutput('[Lyric] 自动翻译失败，保留原字幕: $error');
+    }
+  }
+
+  Future<bool> _loadLyricFromServer(
+      AudioTrack track, int requestId, AuthState? session) async {
+    if (session == null || !session.isLoggedIn) return false;
+    final api = ref.read(kikoeruApiServiceProvider);
+    bool current() {
+      if (!_isCurrentLoadRequest(requestId)) return false;
+      if (!_isSameTrack(ref.read(currentTrackProvider).value, track)) return false;
+      final auth = ref.read(authProvider);
+      return auth.isLoggedIn && auth.host == session.host &&
+          auth.token == session.token && auth.currentUser?.name == session.currentUser?.name &&
+          api.currentHost == session.host && api.currentToken == session.token;
+    }
+
+    final result = await ServerLyricService.load(api, track, current);
+    if (result == null || !current()) return false;
+    _setStateForLoadRequest(requestId, LyricState(
+      lyrics: result.lines,
+      lyricUrl: result.url,
+      isAILyric: result.isAI,
+    ));
+    return true;
   }
 
   // 从字幕库查找匹配的字幕文件（使用数据库查询）
   Future<String?> _findLyricInLibrary(AudioTrack track) async {
     try {
-      final trackTitle = track.title;
-      final workId = track.workId;
+      return await SubtitleLibraryService.withStorage((storage) async {
+        final trackTitle = track.title;
+        final workId = track.workId;
 
-      _log.captureOutput(
-          '[Lyric] 在字幕库中查找: track="$trackTitle", workId=$workId');
+        _log.captureOutput(
+            '[Lyric] 在字幕库中查找: track="$trackTitle", workId=$workId');
 
-      // 确保数据库已初始化
-      await SubtitleLibraryService.ensureInitialized();
+        // 优先级1: 通过 workId 查询数据库
+        if (workId != null) {
+          final records =
+              await SubtitleDatabase.instance.getFilesByWorkId(workId);
+          if (records.isNotEmpty) {
+            String? bestMatchPath;
+            double bestScore = 0.0;
 
-      // 获取字幕库根目录，用于将相对路径拼接为绝对路径
-      final libraryDir =
-          await SubtitleLibraryService.getSubtitleLibraryDirectory();
-      final libraryRoot = libraryDir.path;
+            for (final record in records) {
+              final (isMatch, score) = SubtitleLibraryService.checkMatch(
+                  record.fileName, trackTitle);
+              if (isMatch && score > bestScore) {
+                final absolutePath = await storage.existingFile(record.relativePath);
+                // 验证文件是否仍存在（DB 可能过期）
+                if (absolutePath == null) continue;
+                bestScore = score;
+                bestMatchPath = absolutePath;
+                if (score == 1.0) {
+                  _log.captureOutput(
+                      '[Lyric] 在数据库中找到完美匹配 (workId=$workId): ${record.fileName}');
+                  return absolutePath;
+                }
+              }
+            }
 
-      // 优先级1: 通过 workId 查询数据库
-      if (workId != null) {
-        final records =
-            await SubtitleDatabase.instance.getFilesByWorkId(workId);
-        if (records.isNotEmpty) {
+            if (bestMatchPath != null) {
+              _log.captureOutput(
+                  '[Lyric] 在数据库中找到最佳匹配 (workId=$workId, score=$bestScore)');
+              return bestMatchPath;
+            }
+          }
+        }
+
+        // 优先级2: 在"已保存"分类中查找
+        final savedRecords = await SubtitleDatabase.instance
+            .getFilesByCategory(SubtitleLibraryService.savedFolderName);
+        if (savedRecords.isNotEmpty) {
           String? bestMatchPath;
           double bestScore = 0.0;
 
-          for (final record in records) {
+          for (final record in savedRecords) {
             final (isMatch, score) =
                 SubtitleLibraryService.checkMatch(record.fileName, trackTitle);
             if (isMatch && score > bestScore) {
-              final absolutePath = record.absolutePath(libraryRoot);
-              // 验证文件是否仍存在（DB 可能过期）
-              if (!await File(absolutePath).exists()) continue;
+              final absolutePath = await storage.existingFile(record.relativePath);
+              if (absolutePath == null) continue;
               bestScore = score;
               bestMatchPath = absolutePath;
               if (score == 1.0) {
-                _log.captureOutput(
-                    '[Lyric] 在数据库中找到完美匹配 (workId=$workId): ${record.fileName}');
+                _log.captureOutput('[Lyric] 在"已保存"中找到完美匹配: ${record.fileName}');
                 return absolutePath;
               }
             }
           }
 
           if (bestMatchPath != null) {
-            _log.captureOutput(
-                '[Lyric] 在数据库中找到最佳匹配 (workId=$workId, score=$bestScore)');
+            _log.captureOutput('[Lyric] 在"已保存"中找到最佳匹配 (score=$bestScore)');
             return bestMatchPath;
           }
         }
-      }
 
-      // 优先级2: 在"已保存"分类中查找
-      final savedRecords = await SubtitleDatabase.instance
-          .getFilesByCategory(SubtitleLibraryService.savedFolderName);
-      if (savedRecords.isNotEmpty) {
-        String? bestMatchPath;
-        double bestScore = 0.0;
-
-        for (final record in savedRecords) {
-          final (isMatch, score) =
-              SubtitleLibraryService.checkMatch(record.fileName, trackTitle);
-          if (isMatch && score > bestScore) {
-            final absolutePath = record.absolutePath(libraryRoot);
-            if (!await File(absolutePath).exists()) continue;
-            bestScore = score;
-            bestMatchPath = absolutePath;
-            if (score == 1.0) {
-              _log.captureOutput('[Lyric] 在"已保存"中找到完美匹配: ${record.fileName}');
-              return absolutePath;
-            }
-          }
-        }
-
-        if (bestMatchPath != null) {
-          _log.captureOutput('[Lyric] 在"已保存"中找到最佳匹配 (score=$bestScore)');
-          return bestMatchPath;
-        }
-      }
-
-      _log.captureOutput('[Lyric] 字幕库中未找到匹配的字幕');
-      return null;
+        _log.captureOutput('[Lyric] 字幕库中未找到匹配的字幕');
+        return null;
+      });
     } catch (e) {
       _log.captureOutput('[Lyric] 字幕库查找出错: $e');
       return null;
@@ -579,7 +639,7 @@ class LyricController extends StateNotifier<LyricState> {
   }
 
   /// 翻译当前播放字幕，完成后立即显示翻译，并按偏好设置保存到字幕库。
-  Future<String?> translateAndSaveCurrentLyrics() async {
+  Future<String?> translateAndSaveCurrentLyrics({bool automatic = false}) async {
     if (state.lyrics.isEmpty || state.isTranslating) return null;
 
     if (state.isTranslated) {
@@ -592,6 +652,11 @@ class LyricController extends StateNotifier<LyricState> {
     final sourceOffset = state.timelineOffset;
     final currentTrack = ref.read(currentTrackProvider).value;
 
+    bool stillCurrent() =>
+        _isCurrentTranslationRequest(requestId) &&
+        (!automatic || ref.read(autoTranslateLyricsProvider)) &&
+        _isSameTrack(currentTrack, ref.read(currentTrackProvider).value);
+
     state = state.copyWith(
       isTranslating: true,
       translatedCount: 0,
@@ -599,7 +664,7 @@ class LyricController extends StateNotifier<LyricState> {
     );
 
     try {
-      final translationService = TranslationService();
+      final translationService = ref.read(lyricTranslationServiceProvider);
 
       // 收集需要翻译的文本（跳过空行和音符占位）
       final textsToTranslate = <String>[];
@@ -613,18 +678,11 @@ class LyricController extends StateNotifier<LyricState> {
         }
       }
 
-      if (textsToTranslate.isEmpty) {
-        if (_isCurrentTranslationRequest(requestId)) {
-          state = state.copyWith(isTranslating: false);
-        }
-        return null;
-      }
+      if (textsToTranslate.isEmpty || !stillCurrent()) return null;
 
-      // 将歌词行用换行符拼接后复用文本浏览的分块翻译机制。
-      const separator = '\n';
-      final joinedText = textsToTranslate.join(separator);
-      final translatedText = await translationService.translateLongText(
-        joinedText,
+      final translatedTexts = await SubtitleTranslation(translationService).translateCues(
+        textsToTranslate,
+        isCurrent: stillCurrent,
         onProgress: (current, total) {
           if (_isCurrentTranslationRequest(requestId)) {
             state = state.copyWith(
@@ -634,27 +692,11 @@ class LyricController extends StateNotifier<LyricState> {
           }
         },
       );
-      if (!_isCurrentTranslationRequest(requestId)) return null;
+      if (!stillCurrent()) return null;
 
-      final latestTrack = ref.read(currentTrackProvider).value;
-      if (!_isSameTrack(currentTrack, latestTrack)) {
-        if (_isCurrentTranslationRequest(requestId)) {
-          state = state.copyWith(isTranslating: false);
-        }
-        return null;
-      }
-
-      // 将翻译结果按换行符拆回逐行，映射回原歌词
-      final translatedTexts = translatedText.split(separator);
-      if (translatedTexts.length > textsToTranslate.length) {
-        final overflow = translatedTexts.skip(textsToTranslate.length - 1);
-        translatedTexts
-          ..removeRange(textsToTranslate.length - 1, translatedTexts.length)
-          ..add(overflow.join(' '));
-      } else if (translatedTexts.length < textsToTranslate.length) {
-        for (var i = translatedTexts.length; i < textsToTranslate.length; i++) {
-          translatedTexts.add(textsToTranslate[i]);
-        }
+      if (translatedTexts.asMap().entries.every(
+          (entry) => entry.value.trim() == textsToTranslate[entry.key].trim())) {
+        throw const FormatException('翻译服务返回了原文');
       }
 
       // 构建翻译后的歌词列表（保留原时间戳）
@@ -667,20 +709,18 @@ class LyricController extends StateNotifier<LyricState> {
       final shouldAutoSave = await ref
           .read(autoSaveTranslatedLyricsProvider.notifier)
           .resolvedEnabled();
-      if (!_isCurrentTranslationRequest(requestId) ||
-          !_isSameTrack(currentTrack, ref.read(currentTrackProvider).value)) {
-        return null;
-      }
+      if (!stillCurrent()) return null;
 
       final savedPath = shouldAutoSave
           ? await _saveTranslatedLyricsToLibrary(
               translated,
-              requestId: requestId,
+              isCurrentRequest: () => stillCurrent() &&
+                  ref.read(autoSaveTranslatedLyricsProvider),
               currentTrack: currentTrack,
               timelineOffset: sourceOffset,
             )
           : null;
-      if (!_isCurrentTranslationRequest(requestId)) return null;
+      if (!stillCurrent()) return null;
 
       state = state.copyWith(
         translatedLyrics: translated,
@@ -693,67 +733,42 @@ class LyricController extends StateNotifier<LyricState> {
       return savedPath;
     } catch (e) {
       _log.captureOutput('[Lyric] 翻译失败: $e');
-      if (_isCurrentTranslationRequest(requestId)) {
+      rethrow;
+    } finally {
+      if (_isCurrentTranslationRequest(requestId) && state.isTranslating) {
         state = state.copyWith(isTranslating: false);
       }
-      rethrow;
     }
   }
 
   Future<String?> _saveTranslatedLyricsToLibrary(
     List<LyricLine> lyrics, {
-    required int requestId,
+    required bool Function() isCurrentRequest,
     required AudioTrack? currentTrack,
     required Duration timelineOffset,
   }) async {
-    bool isCurrentRequest() =>
-        _isCurrentTranslationRequest(requestId) &&
-        _isSameTrack(currentTrack, ref.read(currentTrackProvider).value);
-
     if (currentTrack == null || lyrics.isEmpty || !isCurrentRequest()) {
       return null;
     }
 
-    final libraryDir =
-        await SubtitleLibraryService.getSubtitleLibraryDirectory();
-    if (!isCurrentRequest()) return null;
-    final savedDir = Directory(
-      path.join(libraryDir.path, SubtitleLibraryService.savedFolderName),
-    );
-    if (!await savedDir.exists()) {
-      await savedDir.create(recursive: true);
-    }
-    if (!isCurrentRequest()) return null;
-
-    final audioNameWithoutExt =
-        SubtitleLibraryService.removeAudioExtension(currentTrack.title);
-    final filePath = path.join(savedDir.path, '$audioNameWithoutExt.lrc');
+    final name = SubtitleLibraryService.removeAudioExtension(currentTrack.title);
+    // LRC 的一条时间戳只能承载一行，多行译文用 VTT 保留原来的段落。
+    final format = lyrics.any((line) => line.text.contains('\n')) ? 'vtt' : 'lrc';
     final content = _exportLyricLines(
       lyrics,
-      format: 'lrc',
+      format: format,
       timelineOffset: timelineOffset,
     );
     if (content.isEmpty) return null;
-
-    final tempFile = File('$filePath.translation-$requestId.tmp');
     try {
-      await tempFile.writeAsString(content, flush: true);
-      if (!isCurrentRequest()) return null;
-
-      // Commit synchronously after the last identity check so a track-change
-      // event cannot interleave between validation and the atomic rename.
-      try {
-        tempFile.renameSync(filePath);
-      } on FileSystemException {
-        final destination = File(filePath);
-        if (destination.existsSync()) destination.deleteSync();
-        tempFile.renameSync(filePath);
-      }
-    } finally {
-      if (tempFile.existsSync()) tempFile.deleteSync();
+      return await SubtitleLibraryService.saveSubtitleBytes(
+        '$name.$format',
+        utf8.encode(content),
+        stillCurrent: isCurrentRequest,
+      );
+    } on SubtitleWriteCancelled {
+      return null;
     }
-    await SubtitleLibraryService.refreshDirectoryCache(savedDir.path);
-    return filePath;
   }
 
   /// 清除翻译结果
@@ -764,6 +779,7 @@ class LyricController extends StateNotifier<LyricState> {
       error: state.error,
       lyricUrl: state.lyricUrl,
       timelineOffset: state.timelineOffset,
+      isAILyric: state.isAILyric,
     );
   }
 
@@ -807,8 +823,9 @@ class LyricController extends StateNotifier<LyricState> {
         final minutes = lyric.startTime.inMinutes;
         final seconds = lyric.startTime.inSeconds % 60;
         final centiseconds = (lyric.startTime.inMilliseconds % 1000) ~/ 10;
+        final line = lyric.text.replaceAll(RegExp(r'[\r\n]+'), ' ');
         buffer.writeln(
-            '[${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}.${centiseconds.toString().padLeft(2, '0')}]${lyric.text}');
+            '[${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}.${centiseconds.toString().padLeft(2, '0')}]$line');
       }
     } else if (format == 'vtt') {
       // WebVTT 格式
@@ -852,24 +869,8 @@ class LyricController extends StateNotifier<LyricState> {
     try {
       _log.captureOutput('[Lyric] 从本地文件加载字幕: $filePath');
 
-      // 读取文件内容
-      final file = File(filePath);
-      if (!await file.exists()) {
-        _setStateForLoadRequest(
-          requestId,
-          LyricState(
-            lyrics: [],
-            isLoading: false,
-            error: '文件不存在',
-          ),
-        );
-        return;
-      }
-      if (!_isCurrentLoadRequest(requestId)) return;
-
-      // 使用智能编码检测读取文件
-      final (content, encoding) =
-          await EncodingUtils.readFileWithEncoding(file);
+      final bytes = await SubtitleLibraryService.readSubtitleBytes(filePath);
+      final (content, encoding) = EncodingUtils.decodeBytes(bytes);
       if (!_isCurrentLoadRequest(requestId)) return;
       _log.captureOutput('[Lyric] 检测到文件编码: $encoding');
 
@@ -880,7 +881,9 @@ class LyricController extends StateNotifier<LyricState> {
         LyricState(
           lyrics: lyrics,
           isLoading: false,
-          lyricUrl: 'file://$filePath',
+          lyricUrl: filePath.contains('%')
+              ? Uri.file(filePath).toString()
+              : 'file://$filePath',
         ),
       );
 

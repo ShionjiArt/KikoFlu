@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 
@@ -92,7 +93,8 @@ class DownloadService {
     final downloadDir = await _getDownloadDirectory();
     final workDir = Directory(p.join(downloadDir.path, workId.toString()));
     if (!await workDir.exists()) {
-      await workDir.create(recursive: true);
+      // Never recreate an offline custom download root.
+      await workDir.create();
     }
     return workDir.path;
   }
@@ -178,13 +180,39 @@ class DownloadService {
     }
   }
 
+  static String currentRequestOwner() {
+    final host = StorageService.getString('server_host') ?? '';
+    final user = StorageService.getMap('current_user')?['name'];
+    return sha256.convert(utf8.encode(jsonEncode([host, user]))).toString();
+  }
+
+  static Options downloadOptions(String url, {required String? owner}) {
+    final host = Uri.tryParse(StorageService.getString('server_host') ?? '');
+    final target = Uri.tryParse(url);
+    final sameSite = host != null && target != null &&
+        host.host.isNotEmpty && target.host == host.host &&
+        host.scheme == target.scheme && host.port == target.port;
+    final token = target?.queryParameters['token'];
+    final signed = token != null && token.isNotEmpty;
+    // 旧任务没有站点和账号摘要，只有链接中的登录标识匹配时才能附加 Cookie。
+    final sameOwner = owner == null ? signed : owner == currentRequestOwner();
+    final sameToken = !signed || token == StorageService.getString('auth_token');
+    return Options(
+      headers: sameSite && sameOwner && sameToken
+          ? StorageService.serverCookieHeaders
+          : {},
+    );
+  }
+
   // 下载封面图片到本地
   Future<String?> _downloadCoverImage(
     int workId,
     String coverUrl, {
+    required String owner,
     String? workDirPath,
   }) async {
     try {
+      final options = downloadOptions(coverUrl, owner: owner);
       final workDir = workDirPath ?? await _getWorkDownloadDirectory(workId);
       final coverFile = File(
         DownloadFilePathService.localPathForRelativePath(
@@ -199,8 +227,9 @@ class DownloadService {
       }
 
       // 下载图片
-      _dio.options.headers.addAll(StorageService.serverCookieHeaders);
-      await _dio.download(coverUrl, coverFile.path);
+      await _dio.download(
+        coverUrl, coverFile.path, options: options,
+      );
       return coverFile.path;
     } catch (e) {
       _log.error('下载封面图片失败: $e', tag: 'Download');
@@ -213,6 +242,7 @@ class DownloadService {
     int workId,
     Map<String, dynamic> metadata,
     String? coverUrl,
+    String owner,
   ) async {
     try {
       final workDir = Directory(await _getWorkDownloadDirectory(workId));
@@ -239,6 +269,7 @@ class DownloadService {
             workDir: workDir,
             coverUrl: coverUrl,
             metadata: metadataToSave,
+            owner: owner,
           ),
         );
       }
@@ -248,6 +279,7 @@ class DownloadService {
   }
 
   Future<void> _saveCoverForMetadata({
+    required String owner,
     required int workId,
     required Directory workDir,
     required String coverUrl,
@@ -256,6 +288,7 @@ class DownloadService {
     final localCoverPath = await _downloadCoverImage(
       workId,
       coverUrl,
+      owner: owner,
       workDirPath: workDir.path,
     );
     if (localCoverPath == null) return;
@@ -433,6 +466,7 @@ class DownloadService {
     required String workTitle,
     required String fileName,
     required String downloadUrl,
+    required String requestOwner,
     required String? hash,
     int? totalBytes,
     Map<String, dynamic>? workMetadata,
@@ -457,6 +491,7 @@ class DownloadService {
       workTitle: workTitle,
       fileName: safeFileName,
       downloadUrl: downloadUrl,
+      requestOwner: requestOwner,
       hash: hash,
       totalBytes: totalBytes,
       workMetadata: workMetadata,
@@ -485,6 +520,7 @@ class DownloadService {
     required String workTitle,
     required String fileName,
     required String downloadUrl,
+    required String requestOwner,
     required String? hash,
     int? totalBytes,
     Map<String, dynamic>? workMetadata,
@@ -504,7 +540,7 @@ class DownloadService {
           final updatedTask = existingTask.copyWith(workMetadata: workMetadata);
           _updateTask(updatedTask, immediate: true);
           // 保存元数据到硬盘
-          await _saveWorkMetadata(workId, workMetadata, coverUrl);
+          await _saveWorkMetadata(workId, workMetadata, coverUrl, requestOwner);
           return updatedTask;
         }
         return existingTask;
@@ -542,6 +578,7 @@ class DownloadService {
           workTitle: workTitle,
           fileName: fileName, // 使用包含路径的完整文件名
           downloadUrl: downloadUrl,
+          requestOwner: requestOwner,
           hash: hash,
           totalBytes: totalBytes ?? await targetFile.length(),
           downloadedBytes: totalBytes ?? await targetFile.length(),
@@ -557,7 +594,7 @@ class DownloadService {
 
         // 保存作品元数据到硬盘
         if (workMetadata != null) {
-          await _saveWorkMetadata(workId, workMetadata, coverUrl);
+          await _saveWorkMetadata(workId, workMetadata, coverUrl, requestOwner);
         }
 
         return task;
@@ -574,6 +611,7 @@ class DownloadService {
       workTitle: workTitle,
       fileName: fileName,
       downloadUrl: downloadUrl,
+      requestOwner: requestOwner,
       hash: hash,
       totalBytes: totalBytes,
       createdAt: DateTime.now(),
@@ -588,7 +626,7 @@ class DownloadService {
 
     // 保存作品元数据到硬盘
     if (workMetadata != null) {
-      await _saveWorkMetadata(workId, workMetadata, coverUrl);
+      await _saveWorkMetadata(workId, workMetadata, coverUrl, requestOwner);
     }
 
     // 自动开始下载（通过队列调度）
@@ -688,6 +726,7 @@ class DownloadService {
       return;
     }
     task = currentTask;
+    final options = downloadOptions(task.downloadUrl, owner: task.requestOwner);
 
     _log.info(
       '开始下载: ${task.fileName} (workId: ${task.workId})',
@@ -767,7 +806,6 @@ class DownloadService {
       const updateInterval = 500; // 500ms 更新一次
       int? firstReportedTotal; // 记录首次收到的total，用于诊断进度跳变
 
-      _dio.options.headers.addAll(StorageService.serverCookieHeaders);
 
       _log.info(
         '开始网络下载: ${task.fileName}, url=${task.downloadUrl}',
@@ -778,6 +816,7 @@ class DownloadService {
       await _dio.download(
         task.downloadUrl,
         tempFilePath,
+        options: options,
         cancelToken: cancelToken,
         onReceiveProgress: (received, total) {
           if (total != -1) {
@@ -994,39 +1033,32 @@ class DownloadService {
       _cancelTokens.remove(taskId);
     }
 
-    // 删除文件
     if (task.status == DownloadStatus.completed) {
-      final workDir = await _getWorkDownloadDirectory(workId);
-      final file = File(
-        DownloadFilePathService.localPathForRelativePath(
-          rootPath: workDir,
-          relativePath: task.fileName,
-        ),
-      );
-      if (await file.exists()) {
-        await file.delete();
-      }
-    }
-
-    // 从任务列表中移除
-    _tasks.removeWhere((t) => t.id == taskId);
-
-    // 检查该作品是否还有其他任务
-    final remainingTasks = _tasks.where((t) => t.workId == workId).toList();
-    if (remainingTasks.isEmpty) {
-      // 如果没有其他任务了，删除整个作品文件夹
-      try {
-        final workDir = await _getWorkDownloadDirectory(workId);
-        final dir = Directory(workDir);
-        if (await dir.exists()) {
-          await dir.delete(recursive: true);
-          _log.info('已删除作品文件夹: $workDir', tag: 'Download');
+      // 旧任务没有保存作品目录名。多个同编号目录时不能猜测要删哪一份。
+      final root = await _getDownloadDirectory();
+      Directory? work;
+      await for (final entry in root.list(followLinks: false)) {
+        if (entry is! Directory ||
+            _localMetadataService.parseWorkFolder(entry)?.id != workId) {
+          continue;
         }
-      } catch (e) {
-        _log.error('删除作品文件夹失败: $e', tag: 'Download');
+        if (work != null) throw StateError('存在多个同编号作品目录，请先确认文件位置');
+        work = entry;
       }
+      // 新下载尚未重扫时没有目录元数据，只能删除实际下载所用的数字目录。
+      final recordedName =
+          task.workMetadata?[LocalWorkMetadataService.localWorkDirNameKey];
+      final expectedName = recordedName is String && recordedName.isNotEmpty
+          ? recordedName
+          : workId.toString();
+      if (work == null || p.basename(work.path) != expectedName) {
+        throw StateError('作品目录已变化，请重新扫描后再删除');
+      }
+      await deleteFile(workId, task.fileName, workDirPath: work.path);
+      return;
     }
 
+    _tasks.removeWhere((t) => t.id == taskId);
     await _saveTasks();
     _tasksController.add(List.from(_tasks));
   }
@@ -1051,6 +1083,12 @@ class DownloadService {
         throw Exception('文件不存在');
       }
 
+      final root = await Directory(workDir).resolveSymbolicLinks();
+      if (!p.isWithin(root, await file.resolveSymbolicLinks()) ||
+          await FileSystemEntity.isLink(file.path)) {
+        throw FileSystemException('文件不在作品目录内', file.path);
+      }
+
       // 删除文件
       await file.delete();
       _log.info('已删除文件: $relativePath', tag: 'Download');
@@ -1066,24 +1104,22 @@ class DownloadService {
             t.status == DownloadStatus.completed,
       );
 
-      // 检查该作品是否还有其他文件
-      final workDirObj = Directory(workDir);
-      if (await workDirObj.exists()) {
-        final contents = await workDirObj.list().toList();
-        // 只剩下 metadata 和 cover 文件时，删除整个作品文件夹
-        final hasOtherFiles = contents.any((entity) {
-          final name = entity.path.split(Platform.pathSeparator).last;
-          return !LocalWorkMetadataService.shouldSkipMetadataFile(
-            name,
-            isRoot: true,
-          );
-        });
-
-        if (!hasOtherFiles) {
-          await workDirObj.delete(recursive: true);
-          _log.info('作品文件夹已空，已删除: $workDir', tag: 'Download');
-          // 删除所有相关任务
-          _tasks.removeWhere((t) => t.workId == workId);
+      // 扫描时忽略的文件也可能属于用户或正在下载。只逐个清理应用创建的
+      // 元数据，最后以非递归删除保证并发新增的文件不会被带走。
+      if (!_tasks.any((t) => t.workId == workId)) {
+        try {
+          final dir = Directory(workDir);
+          final contents = await dir.list(followLinks: false).toList();
+          if (contents.every((entry) => entry is File &&
+              {LocalWorkMetadataService.metadataFileName, 'cover.jpg'}
+                  .contains(p.basename(entry.path)))) {
+            for (final entry in contents) {
+              await entry.delete();
+            }
+            await dir.delete();
+          }
+        } on FileSystemException catch (e) {
+          _log.warning('保留未清理的作品目录: $e', tag: 'Download');
         }
       }
 
@@ -1141,7 +1177,8 @@ class DownloadService {
 
     if (task.id.isEmpty) return null;
 
-    final workDir = await _getWorkDownloadDirectory(workId);
+    final root = await _getDownloadDirectory();
+    final workDir = p.join(root.path, workId.toString());
     final file = File(
       DownloadFilePathService.localPathForRelativePath(
         rootPath: workDir,
@@ -1233,6 +1270,7 @@ class DownloadService {
           await _downloadCoverImage(
             workId,
             coverUrl,
+            owner: currentRequestOwner(),
             workDirPath: workDir.path,
           );
           _log.info('已下载作品封面: RJ$workId', tag: 'Download');
@@ -1619,11 +1657,7 @@ class DownloadService {
       // 获取下载目录
       final downloadDir = await _getDownloadDirectory();
       if (!await downloadDir.exists()) {
-        _log.warning('下载目录不存在，清空所有已完成任务', tag: 'Download');
-        _tasks.removeWhere((t) => t.status == DownloadStatus.completed);
-        _tasksController.add(List.from(_tasks));
-        await _saveTasks();
-        return;
+        throw FileSystemException('下载目录不可用，保留已完成任务', downloadDir.path);
       }
 
       // 扫描硬盘上所有的作品文件夹
@@ -1673,6 +1707,9 @@ class DownloadService {
 
       // 执行删除
       if (tasksToRemove.isNotEmpty) {
+        if (!await downloadDir.exists()) {
+          throw FileSystemException('下载目录不可用，保留已完成任务', downloadDir.path);
+        }
         _tasks.removeWhere((t) => tasksToRemove.contains(t.id));
         _log.info('删除了 ${tasksToRemove.length} 个不存在的任务', tag: 'Download');
       }
@@ -1754,7 +1791,10 @@ class DownloadService {
                   downloadedBytes: await entity.length(),
                   createdAt: entity.statSync().modified,
                   completedAt: entity.statSync().modified,
-                  workMetadata: metadata,
+                  workMetadata: metadata ?? {
+                    LocalWorkMetadataService.localWorkDirNameKey:
+                        p.basename(workDir.path),
+                  },
                 );
                 newTasks.add(newTask);
                 _log.info('发现新文件: $fullFileName ($workTitle)', tag: 'Download');

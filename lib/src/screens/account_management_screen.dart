@@ -58,11 +58,8 @@ class _AccountManagementScreenState
           account.username,
           account.password,
           account.host,
-          account.serverCookie);
-
-      if (success) {
-        await AccountDatabase.instance.setActiveAccount(account.id!);
-      }
+          account.serverCookie,
+          accountId: account.id);
 
       if (success && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

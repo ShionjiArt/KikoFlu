@@ -7,6 +7,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../models/audio_track.dart';
 import '../models/audio_gain_settings.dart';
 import '../models/audio_tap_playlist_mode.dart';
+import '../models/playback_repeat_mode.dart';
 import '../models/work.dart';
 import '../services/audio_player_service.dart';
 import '../services/log_service.dart';
@@ -92,22 +93,14 @@ final progressProvider = Provider<double>((ref) {
   );
 });
 
-/// 是否可以播放下一首（列表未结束或开启了循环模式）
+/// 是否可以跳转到下一首。
 final canSkipNextProvider = Provider<bool>((ref) {
-  final service = ref.watch(audioPlayerServiceProvider);
-  final audioState = ref.watch(audioPlayerControllerProvider);
-  // 监听队列和当前曲目变化
+  ref.watch(
+    audioPlayerControllerProvider.select((state) => state.repeatMode),
+  );
   ref.watch(queueProvider);
   ref.watch(currentTrackProvider);
-
-  // 如果开启了列表循环或单曲循环，始终可以跳转
-  if (audioState.repeatMode == LoopMode.all ||
-      audioState.repeatMode == LoopMode.one) {
-    return true;
-  }
-
-  // 否则检查是否还有下一首
-  return service.hasNext;
+  return ref.watch(audioPlayerServiceProvider).hasNext;
 });
 
 // Audio Player Controller
@@ -239,12 +232,11 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     if (shouldAppend) {
       final indexMap = await _service.appendTracks([track]);
       final targetIndex = indexMap[track.id];
-      if (targetIndex != null) {
-        await _service.skipToIndex(targetIndex);
+      if (targetIndex == null || !await _service.skipToIndex(targetIndex)) {
+        return;
       }
     } else {
-      await _service.updateQueue([track]);
-      await _service.play();
+      if (!await _service.playQueue([track])) return;
     }
     _ref.read(miniPlayerVisibilityProvider.notifier).show();
 
@@ -295,14 +287,13 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
       final indexMap = await _service.appendTracks(queueTracks);
       final targetTrack = queueTracks[queueStartIndex];
       final targetIndex = indexMap[targetTrack.id];
-      if (targetIndex != null) {
-        await _service.skipToIndex(targetIndex);
+      if (targetIndex == null || !await _service.skipToIndex(targetIndex)) {
+        return;
       }
     } else {
-      await _service.updateQueue(queueTracks, startIndex: queueStartIndex);
-      _log.captureOutput('[AudioController] updateQueue完成');
-      await _service.play();
-      _log.captureOutput('[AudioController] play完成');
+      if (!await _service.playQueue(queueTracks, startIndex: queueStartIndex)) {
+        return;
+      }
     }
     _ref.read(miniPlayerVisibilityProvider.notifier).show();
 
@@ -378,14 +369,11 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
     await _service.moveTrack(oldIndex, newIndex);
   }
 
-  Future<void> setRepeatMode(LoopMode mode) async {
+  Future<void> cycleRepeatMode() async {
+    const modes = PlaybackRepeatMode.values;
+    final mode = modes[(state.repeatMode.index + 1) % modes.length];
     await _service.setRepeatMode(mode);
     state = state.copyWith(repeatMode: mode);
-  }
-
-  Future<void> setShuffleMode(bool enabled) async {
-    await _service.setShuffleMode(enabled);
-    state = state.copyWith(shuffleMode: enabled);
   }
 
   Future<void> setVolume(double volume) async {
@@ -409,27 +397,23 @@ class AudioPlayerController extends StateNotifier<AudioPlayerState> {
 
 // Audio Player State
 class AudioPlayerState {
-  final LoopMode repeatMode;
-  final bool shuffleMode;
+  final PlaybackRepeatMode repeatMode;
   final double volume;
   final double speed;
 
   const AudioPlayerState({
-    this.repeatMode = LoopMode.off,
-    this.shuffleMode = false,
+    this.repeatMode = PlaybackRepeatMode.off,
     this.volume = 1.0,
     this.speed = 1.0,
   });
 
   AudioPlayerState copyWith({
-    LoopMode? repeatMode,
-    bool? shuffleMode,
+    PlaybackRepeatMode? repeatMode,
     double? volume,
     double? speed,
   }) {
     return AudioPlayerState(
       repeatMode: repeatMode ?? this.repeatMode,
-      shuffleMode: shuffleMode ?? this.shuffleMode,
       volume: volume ?? this.volume,
       speed: speed ?? this.speed,
     );

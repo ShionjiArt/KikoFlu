@@ -378,6 +378,8 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
   ) {
     final notifier = ref.read(worksProvider.notifier);
     return WorksGridView(
+      // 新账号的首屏可能与旧账号相同，不能复用旧列表的翻页去重记录。
+      key: ValueKey(worksState.sessionRevision),
       works: worksState.works,
       layoutType: worksState.layoutType,
       scrollController: _scrollControllers[worksState.displayMode],
@@ -389,7 +391,7 @@ class _WorksScreenState extends ConsumerState<WorksScreen>
       isLoadingMore: worksState.isLoadingMore,
       hasMore: worksState.hasMore,
       error: worksState.error,
-      loadMoreError: null,
+      loadMoreError: worksState.loadMoreError,
       onLoadMore:
           worksState.displayMode == DisplayMode.all ? null : notifier.loadMore,
       onRetry: notifier.refresh,
