@@ -18,14 +18,14 @@ replace() { # 文件 旧文本 新文本 至少出现几次
   count=$(grep -cF -- "$old" "$file" || true)
   if [ "$count" -lt "$min" ]; then
     if grep -qF -- "$new" "$file"; then
-      echo "$file：已经是「$new」" >&2
+      echo "${file}：已经是「${new}」" >&2
       return 0
     fi
-    echo "::error file=$file::找不到「$old」（只有 $count 处，至少要 $min 处），上游可能改了 iOS 工程，请更新 $0" >&2
+    echo "::error file=$file::找不到「${old}」（只有 $count 处，至少要 $min 处），上游可能改了 iOS 工程，请更新 $0" >&2
     exit 1
   fi
   OLD=$old NEW=$new perl -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$file"
-  echo "$file：$count 处「$old」→「$new」" >&2
+  echo "${file}：$count 处「${old}」→「${new}」" >&2
 }
 
 replace "$podfile" "platform :ios, '13.0'" "platform :ios, '15.0'" 1
