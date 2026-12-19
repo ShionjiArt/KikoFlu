@@ -1,0 +1,247 @@
+name: iOS Release (AltStore)
+
+# 改动合并到 fork 的 main 后，用 Xcode 27 编译未签名的 iOS 安装包，发布成新的 Release，
+# 再让 AltStore 源的工作流（altstore.yml）更新 https://shionjiart.github.io/KikoFlu/altstore.json，
+# 手机上的 AltStore / SideStore 就能直接更新。
+#
+# - 只在改到 App 本身（lib/、ios/、assets/、third_party/、pubspec.*、l10n.yaml）或本工作流时运行，
+#   只改文档和其他 CI 的不发版。
+# - fork 内部 PR 上只编译检查、不发布，安装包留在运行页面 7 天。
+# - 手动运行默认也是试运行；取消勾选 dry_run 并且选 main 时才发布。
+# - 版本号用 pubspec 里的上游版本，构建号是 main 上的提交数，标签是 v<版本>-duo.<构建号>。
+#   上游版本不变时构建号也一直增大，AltStore 照样能认出新版本。
+# - 只发布比已发布的都新的构建：重跑旧的运行不会把旧版本顶到最新。
+#
+# 上游的最低系统版本是 iOS 13，Xcode 27 最低只支持 iOS 15，由 patch_ios15.sh 在编译前临时修改，
+# 不提交到 main（以后同步上游、给上游开 PR 都会带上）。
+on:
+  push:
+    branches: [main]
+    paths:
+      - lib/**
+      - ios/**
+      - assets/**
+      - third_party/**
+      - pubspec.yaml
+      - pubspec.lock
+      - l10n.yaml
+      - .github/ios-altstore/**
+      - .github/workflows/ios_altstore_release.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - lib/**
+      - ios/**
+      - assets/**
+      - third_party/**
+      - pubspec.yaml
+      - pubspec.lock
+      - l10n.yaml
+      - .github/ios-altstore/**
+      - .github/workflows/ios_altstore_release.yml
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "试运行：只编译，不发布"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# 会发布的运行共用一组，一次只发一个版本，排队时只留最新的一次（它包含之前所有的改动）；
+# PR 检查按 PR 分组，推了新提交就取消旧的；手动试运行各自一组，不会挤掉排队中的发布。
+concurrency:
+  group: ios-altstore-${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) && 'release' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('dry-{0}', github.run_id)) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build iOS
+    # 只在这个 fork 里运行（别人再 fork 时不会跟着发版）。
+    if: github.repository == 'ShionjiArt/KikoFlu'
+    # 要用 iOS 27.1 SDK 编译，iPhone Duo 才会全屏显示；macos-26 只有 Xcode 26。
+    runs-on: xcode-27
+    timeout-minutes: 60
+    permissions:
+      contents: write # 发 Release（会同时建标签）
+      actions: write # 通知 AltStore 源的工作流
+    env:
+      # 只有 main 上的 push，或在 main 上手动运行且取消了试运行，才发布。
+      WANT_PUBLISH: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
+    steps:
+      # 不把令牌留在 .git/config 里：编译时会跑第三方的 pod 和脚本。令牌只交给最后发布的那一步。
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 构建号是提交数；要读已有的 v*-duo.* 标签
+          persist-credentials: false
+
+      - name: Decide version
+        id: ver
+        run: |
+          version=$(sed -n 's/^version: *\([0-9][0-9.]*\).*/\1/p' pubspec.yaml)
+          [ -n "$version" ] || { echo "::error::pubspec.yaml 里读不到版本号"; exit 1; }
+          build=$(git rev-list --count HEAD)
+          sha=$(git rev-parse HEAD)
+          tag="v${version}-duo.${build}"
+          # 已发布的 duo 构建里最大的构建号（检出时已经取到所有标签）。
+          max_build=$(git tag --list 'v*-duo.*' | sed -n 's/.*-duo\.\([0-9][0-9]*\)$/\1/p' | sort -n | tail -1 || true)
+          existing=$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)
+          prev=$(git tag --list 'v*-duo.*' --merged HEAD | grep -vxF "$tag" \
+            | sed -n 's/^\(.*-duo\.\([0-9][0-9]*\)\)$/\2 \1/p' | sort -n | tail -1 | cut -d" " -f2 || true)
+
+          publish=false # 编译后发布新 Release
+          redispatch=false # 已经发布过这个提交：不再编译，只重新生成 AltStore 源
+          if [ "$WANT_PUBLISH" = true ]; then
+            if [ -n "$existing" ]; then
+              if [ "$existing" = "$sha" ]; then
+                echo "::notice::$tag 已经发布过（同一个提交重跑），只重新生成 AltStore 源"
+                redispatch=true
+              else
+                echo "::error::标签 $tag 已经指向 ${existing:0:9}，不是 ${sha:0:9}（main 的历史被改写过？）"
+                exit 1
+              fi
+            elif [ -n "$max_build" ] && [ "$build" -le "$max_build" ]; then
+              echo "::notice::构建 $build 不比已发布的 $max_build 新（重跑了旧的运行？），不发布"
+            else
+              publish=true
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "sha=$sha"
+            echo "tag=$tag"
+            echo "prev=$prev"
+            echo "publish=$publish"
+            echo "redispatch=$redispatch"
+            # 不发布的 main 运行（旧构建）就不必编译了；PR 和试运行照常编译检查。
+            echo "skip_build=$([ "$WANT_PUBLISH" = true ] && [ "$publish" = false ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+          echo "版本 ${version}，构建号 ${build}，标签 ${tag}，上个版本 ${prev:-无}，发布：$publish" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Select Xcode 27
+        if: steps.ver.outputs.skip_build != 'true'
+        run: |
+          xcode=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      # 和本机验证过的版本一致（Flutter 3.47.8 + Xcode 27）。
+      - name: Setup Flutter
+        if: steps.ver.outputs.skip_build != 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.47.8
+          cache: true
+
+      - name: Raise minimum iOS to 15.0 (not committed)
+        if: steps.ver.outputs.skip_build != 'true'
+        run: bash .github/ios-altstore/patch_ios15.sh
+
+      - name: Get dependencies
+        if: steps.ver.outputs.skip_build != 'true'
+        run: flutter pub get
+
+      - name: Build iOS
+        id: build
+        if: steps.ver.outputs.skip_build != 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          SHA: ${{ steps.ver.outputs.sha }}
+        run: |
+          flutter build ios --release --no-codesign --no-pub --build-name="$VERSION" --build-number="$BUILD"
+          ln -sfn ./build/ios/iphoneos Payload
+          # 和 PiliPlus 一样，给 framework 做 ad-hoc 签名，侧载工具重签时更稳。
+          find Payload/Runner.app/Frameworks -type d -name "*.framework" \
+            -exec codesign --force --sign - --preserve-metadata=identifier,entitlements {} \;
+          ipa="KikoFlu_ios_${VERSION}-duo.${BUILD}_$(TZ=Asia/Tokyo date +%Y%m%d)_${SHA:0:7}_unsigned.ipa"
+          zip -qr9 "$ipa" Payload/Runner.app
+          shasum -a 256 "$ipa" > "$ipa.sha256"
+
+          plist=Payload/Runner.app/Info.plist
+          read_plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
+          sdk=$(read_plist DTSDKName)
+          min_os=$(read_plist MinimumOSVersion)
+          case "$sdk" in iphoneos27.*) ;; *) echo "::error::SDK 是 ${sdk}，不是 iOS 27，iPhone Duo 上不会全屏"; exit 1 ;; esac
+          [ "$(read_plist CFBundleVersion)" = "$BUILD" ] || { echo "::error::构建号不对"; exit 1; }
+          [ "$(read_plist CFBundleShortVersionString)" = "$VERSION" ] || { echo "::error::版本号不对"; exit 1; }
+          {
+            echo "ipa=$ipa"
+            echo "sha256=$(cut -d ' ' -f 1 "$ipa.sha256")"
+            echo "sdk=$sdk"
+            echo "min_os=$min_os"
+            echo "xcode=$(xcodebuild -version | head -1)"
+          } >> "$GITHUB_OUTPUT"
+          ls -l "$ipa"
+
+      - name: Write release notes
+        if: steps.ver.outputs.skip_build != 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          SHA: ${{ steps.ver.outputs.sha }}
+          PREV: ${{ steps.ver.outputs.prev }}
+          IPA: ${{ steps.build.outputs.ipa }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          SDK: ${{ steps.build.outputs.sdk }}
+          MIN_OS: ${{ steps.build.outputs.min_os }}
+          XCODE: ${{ steps.build.outputs.xcode }}
+        run: |
+          {
+            echo "sssakuya 维护的 KikoFlu：上游 pa-jesusf/KikoFlu ${VERSION}，加上 iPhone Duo 适配（上游 PR #89、#92）。"
+            echo
+            if [ -n "$PREV" ]; then
+              echo "### 自 ${PREV} 以来的改动"
+              echo
+              changes=$(git log --no-merges --format='- %s' "$PREV..$SHA" -- \
+                lib ios assets third_party pubspec.yaml pubspec.lock l10n.yaml | head -40 || true)
+              echo "${changes:-- 只有构建配置的改动}"
+            else
+              echo "第一个通过 AltStore 源发布的版本。"
+            fi
+            echo
+            echo "### 构建信息"
+            echo
+            echo "- 提交：${SHA:0:9}"
+            echo "- 构建号：${BUILD}"
+            echo "- ${XCODE}，SDK ${SDK}，最低 iOS ${MIN_OS}"
+            echo "- 未签名，用 AltStore / SideStore 安装时会用你自己的 Apple ID 签名"
+            echo "- \`${IPA}\` SHA-256：\`${SHA256}\`"
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA (check only)
+        if: steps.ver.outputs.skip_build != 'true' && steps.ver.outputs.publish != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-ipa-check
+          path: |
+            KikoFlu_ios_*.ipa
+            KikoFlu_ios_*.ipa.sha256
+            notes.md
+          retention-days: 7
+
+      - name: Publish release
+        if: steps.ver.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          SHA: ${{ steps.ver.outputs.sha }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          IPA: ${{ steps.build.outputs.ipa }}
+        run: |
+          gh release create "$TAG" "$IPA" "$IPA.sha256" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --title "KikoFlu ${VERSION} Duo（构建 ${BUILD}）" --notes-file notes.md --latest
+
+      # GITHUB_TOKEN 发的 Release 不会触发 altstore.yml 的 Release 事件，所以直接运行它。
+      - name: Update AltStore source
+        if: steps.ver.outputs.publish == 'true' || steps.ver.outputs.redispatch == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run altstore.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH"
